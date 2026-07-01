@@ -1,0 +1,140 @@
+ADVANCED PRINT SPOOLER SIMULATOR — ARCHITECTURE DIAGRAM
+=========================================================
+
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                              UI LAYER                                           │
+│                                                                                 │
+│   TUIRenderer (ui/TUIRenderer.h/.cpp)                                           │
+│   ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌────────────┐ ┌──────────┐ │
+│   │  Dashboard  │ │  Job Queue  │ │  Printers   │ │  Heap View │ │ Audit Log│ │
+│   │    Tab      │ │    Tab      │ │    Tab      │ │    Tab     │ │   Tab    │ │
+│   └──────┬──────┘ └──────┬──────┘ └──────┬──────┘ └─────┬──────┘ └────┬─────┘ │
+│          │               │               │               │              │       │
+│   ┌──────▼───────────────▼───────────────▼───────────────▼──────────────▼─────┐ │
+│   │                  FTXUI ScreenInteractive                                  │ │
+│   │            500ms refresh thread → PostEvent(Custom)                       │ │
+│   └─────────────────────────────────────────────────────────────────────────┘ │
+│                                                                                 │
+│   RULE: No business logic in UI. UI only reads snapshots from service layer.   │
+└────────────────────────────────────────────────────┬────────────────────────────┘
+                                                     │ Calls (thread-safe API)
+                                                     ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                           SERVICE / LOGIC LAYER                                 │
+│                                                                                 │
+│   SpoolerService (service/SpoolerService.h/.cpp)                                │
+│   ┌─────────────────────────────────────────────────────────────────────────┐  │
+│   │  Thread 0 (main)   │  addJob()      cancelJob()   updatePriority()      │  │
+│   │                    │  delayJob()    restoreJob()  getDashboardStats()   │  │
+│   │  Printer Thread 1  │  ─────────────────────────────────────────────────│  │
+│   │  Printer Thread 2  │  printerLoop():                                   │  │
+│   │  Printer Thread 3  │    wait(jobAvailable_) → extractMin() →           │  │
+│   │  Printer Thread 4  │    simulatePrinting() → markCompleted()           │  │
+│   │  Printer Thread 5  │                                                   │  │
+│   │                    │  spoolerMutex_ guards all shared state            │  │
+│   └─────────────────────────────────────────────────────────────────────────┘  │
+│                                                                                 │
+│   AuthService              AuditService                                         │
+│   (service/AuthService)    (service/AuditService)                               │
+│   login / logout / signup  log() / getLogs() / exportToFile()                  │
+│   FNV-1a password hashing  std::deque<LogEntry> circular buffer                │
+│                                                                                 │
+└─────────┬───────────────────────────┬───────────────────────────────────────────┘
+          │ Owns/uses                  │ Uses
+          ▼                            ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                         DATA STRUCTURE LAYER                                    │
+│                                                                                 │
+│   MinHeap<shared_ptr<PrintJob>, JobCompare>     HashMap<string, shared_ptr<>>   │
+│   (ds/MinHeap.h — template, header-only)        (ds/HashMap.h — template)       │
+│                                                                                 │
+│   ┌──────────────────────────────┐              ┌───────────────────────────┐   │
+│   │   Heap Array (0-indexed)     │              │  Bucket Array [64 slots]  │   │
+│   │   [P1][P2][P2][P3][P4][P5] │              │  [0] → null               │   │
+│   │    ↑  root = min priority   │              │  [1] → JOB-0001 → null    │   │
+│   │                              │              │  [2] → JOB-0007→JOB-0003  │   │
+│   │   siftUp()    O(log n)       │              │  [3] → null               │   │
+│   │   siftDown()  O(log n)       │              │       FNV-1a hash fn      │   │
+│   │   heapify()   O(n)           │              │       load factor: 0.75   │   │
+│   │   insert()    O(log n)       │              │       separate chaining   │   │
+│   │   extractMin()O(log n)       │              └───────────────────────────┘   │
+│   │   NO STL HEAP OPS USED       │                                              │
+│   └──────────────────────────────┘                                              │
+│                                                                                 │
+│   PrintJob (model/PrintJob.h/.cpp)    Printer (model/Printer.h)                 │
+│   User (model/User.h)                                                           │
+│                                                                                 │
+│   RULE: Pure algorithms and data. No I/O, no threads, no UI here.              │
+└────────────────────────────────────┬────────────────────────────────────────────┘
+                                     │ Reads/writes
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                        STORAGE / PERSISTENCE LAYER                              │
+│                                                                                 │
+│   FileManager (storage/FileManager.h/.cpp)                                      │
+│   ┌─────────────────────────────────────────────────────────────────────────┐  │
+│   │  saveQueueState()  ──► data/spooler_state.dat   (pipe-delimited CSV)   │  │
+│   │  loadQueueState()  ◄── data/spooler_state.dat   (with NEXT_JOB_ID=N)  │  │
+│   │  saveAuditLog()    ──► data/audit_log.txt        (human-readable)      │  │
+│   │  fileExists()                                                           │  │
+│   │  ensureDirectory()                                                      │  │
+│   └─────────────────────────────────────────────────────────────────────────┘  │
+│                                                                                 │
+│   File Schemas:                                                                 │
+│                                                                                 │
+│   spooler_state.dat:                                                            │
+│     # comment                                                                   │
+│     NEXT_JOB_ID=42                                                              │
+│     JOB-0001|Thesis.pdf|50|1|Queued|15:10:00|15:10:05|-1||alice               │
+│     JOB-0002|Invoice.doc|5|3|Delayed|15:10:01|15:11:00|-1|No paper|bob        │
+│                                                                                 │
+│   users.dat:                                                                    │
+│     # comment                                                                   │
+│     admin|8a3f12bc|ADMIN                                                        │
+│     alice|3d7e9a01|USER                                                         │
+│                                                                                 │
+│   RULE: Only file I/O here. No business logic, no data structures.             │
+└─────────────────────────────────────────────────────────────────────────────────┘
+
+JOB LIFECYCLE STATE MACHINE
+────────────────────────────
+
+  addJob()                                       printer picks up
+  ──────────►  SUBMITTED ──► QUEUED ────────────────────────────────► PRINTING ──► COMPLETED
+                               │                                           │
+                         delayJob()                               (forcibly set offline
+                               │                                    while printing —
+                               ▼                                    job finishes first)
+                           DELAYED
+                               │
+                         restoreJob()
+                               │
+                               └──────────────────────────────────────► QUEUED (back in heap)
+
+  cancelJob()  (any non-PRINTING, non-COMPLETED state)
+  ──────────►  CANCELED  (removed from heap + hashmap index)
+
+THREADING DIAGRAM
+─────────────────
+
+  Main Thread          Printer 1            Printer 2..5           UI Refresh Thread
+  ──────────           ──────────           ──────────────          ─────────────────
+  initialize()         printerLoop()        printerLoop()           loop every 500ms:
+    start 5 threads    ┌──────────┐         ┌──────────┐             PostEvent(Custom)
+                       │wait(cond)│         │wait(cond)│               │
+  addJob()             └────┬─────┘         └──────────┘           TUI re-renders
+    heap_.insert()          │                                       (snapshots state
+    notify_one()       ─────▼─────                                   under mutex)
+                       │lock mutex│
+  UI calls             │extractMin│
+  getDashboardStats()  │unlock    │
+    lock mutex         │          │
+    copy stats         │simulate  │  ← LONG SLEEP: no lock held
+    unlock             │printing  │
+                       │          │
+                       │lock mutex│
+                       │markDone  │
+                       │unlock    │
+                       └──────────┘
+                            │
+                        loop back
